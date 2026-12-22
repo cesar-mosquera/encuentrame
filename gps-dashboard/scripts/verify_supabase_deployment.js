@@ -1,13 +1,44 @@
 /**
- * Script de auditoría y verificación pre-vuelo de Supabase para Staging y Producción
- * 
+ * Auditoría de esquema Supabase — EXCLUSIVA DE STAGING.
+ *
+ * Este script usa service_role e invoca RPCs privilegiadas, por lo que NO debe
+ * ejecutarse nunca contra producción. La separación por entorno es obligatoria:
+ *
+ * Doble protección (fail closed):
+ *   1. VERIFY_ENV debe ser exactamente "staging".
+ *   2. El Project ID extraído de SUPABASE_URL debe estar en STAGING_PROJECT_REFS
+ *      (o la URL exacta en STAGING_SUPABASE_URLS) y NO estar en
+ *      PRODUCTION_PROJECT_REFS. Ambas listas son obligatorias.
+ *
  * Uso:
- *   SUPABASE_URL="https://tu-proyecto.supabase.co" SUPABASE_SERVICE_ROLE_KEY="tu-key" node scripts/verify_supabase_deployment.js
+ *   VERIFY_ENV=staging \
+ *   SUPABASE_URL="https://<staging-ref>.supabase.co" \
+ *   STAGING_PROJECT_REFS="<staging-ref>" \
+ *   PRODUCTION_PROJECT_REFS="<prod-ref>" \
+ *   SUPABASE_SERVICE_ROLE_KEY="<staging-key>" \
+ *   node scripts/verify_supabase_deployment.js
  */
 
 import { createClient } from '@supabase/supabase-js';
+import { GuardError, validateStagingTarget } from './verify_guard.js';
 
-const supabaseUrl = process.env.SUPABASE_URL || 'https://your-project.supabase.co';
+try {
+  validateStagingTarget({
+    env: process.env.VERIFY_ENV,
+    url: process.env.SUPABASE_URL,
+    stagingRefs: process.env.STAGING_PROJECT_REFS,
+    productionRefs: process.env.PRODUCTION_PROJECT_REFS,
+    stagingUrls: process.env.STAGING_SUPABASE_URLS,
+  });
+} catch (error) {
+  if (error instanceof GuardError) {
+    console.error(`❌ DENEGADO: ${error.message}`);
+    process.exit(1);
+  }
+  throw error;
+}
+
+const supabaseUrl = process.env.SUPABASE_URL || '';
 const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY || 'your-key';
 
 console.log('=====================================================');

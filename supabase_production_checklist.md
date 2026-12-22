@@ -2,6 +2,60 @@
 
 Esta guía contiene los pasos exactos para certificar la base de datos Supabase real y realizar el build y verificación del APK release de Android.
 
+## 0. Estado de validación
+
+Las pruebas de integración locales demuestran que las políticas RLS y las Edge
+Functions funcionan con las migraciones y la configuración cargadas en ese
+entorno. **No** demuestran por sí solas que el proyecto remoto `JC_GPS` tenga las
+mismas migraciones, que las políticas estén desplegadas en producción, que las
+Edge Functions tengan los controles correctos ni que el enlace compartido
+funcione en todos los caminos de UI/API. Por eso se distinguen estos estados:
+
+| Control | Estado |
+| --- | --- |
+| Guard de staging | Cerrado en código y pruebas |
+| RLS en Supabase local | Validado |
+| Paridad con Supabase remoto | Pendiente |
+| Edge Functions | Validado en local (`test:edge`); pendiente en remoto |
+| Enlace compartido UI/API | Pendiente |
+| Retención y eliminación | Pendiente |
+| Android en dispositivos reales | Pendiente |
+| Operación y continuidad | Pendiente |
+
+Criterios que deben mantenerse en toda prueba de RLS/Edge Functions:
+
+1. Las operaciones que representan a un usuario usan su JWT y la clave `anon`;
+   `service_role` solo se emplea para preparar/verificar el escenario, nunca
+   para la operación bajo prueba.
+2. Se comprueban las filas afectadas y el estado posterior en la base de datos,
+   no solo el código HTTP: un `UPDATE`/`DELETE` bloqueado por RLS puede devolver
+   éxito modificando cero filas.
+3. La revocación se prueba con el mecanismo real: un token todavía no expirado
+   deja de poder escribir posiciones tras marcar el dispositivo `inactive` y/o
+   eliminarlo de Auth.
+4. La limpieza usa `if: always()` y tolera fallos de inicialización y
+   cancelaciones.
+
+### Decisiones de seguridad pendientes
+
+- **IP de confianza:** `provision-device` usa por defecto el peer real
+  (`remoteAddr`) e ignora `X-Forwarded-For`, `X-Real-IP` y `CF-Connecting-IP`.
+  Detrás de un proxy de confianza hay que definir `TRUST_PROXY_HEADERS=true`;
+  solo entonces se toma el salto más a la derecha de `X-Forwarded-For`. Las
+  pruebas de integración activan ese modo para poder fijar una IP, y las
+  pruebas unitarias de `scripts/client_ip.test.js` cubren ambos modos.
+- **Expiración del código de activación:** `organizations.activation_code` no
+  tiene TTL. La prueba de "código expirado" cubre únicamente la ventana de
+  `provision_rate_limits`, que es el único estado que caduca hoy. Si el negocio
+  exige códigos temporales, hay que añadir `expires_at` (y valorar
+  `consumed_at`) al esquema y una validación/consumo atómico en
+  `provision-device`. Sin ese cambio no se puede afirmar que el código expire.
+  La duración debe definirse según el proceso de aprovisionamiento.
+- **Concurrencia de aprovisionamiento:** las solicitudes repetidas en secuencia
+  están cubiertas (anti-hijack e idempotencia). Dos altas simultáneas del mismo
+  `device_id` aún no tienen una reserva atómica; debe probarse y resolverse
+  antes de exponer el endpoint a cargas concurrentes.
+
 ---
 
 ## 1. Verificación de la Instancia Supabase en Producción
@@ -21,12 +75,22 @@ Esto creará:
 - Borrado en cascada de vehículos: `delete_vehicle_cascade`.
 - Jobs de `pg_cron`: `reconcile-pending-deletions` (cada 15 min) y `purge-old-gps-locations` (diario, borra posiciones con más de 90 días).
 
-### B. Auditoría automática
+### B. Auditoría automática (solo staging)
 ```bash
 cd gps-dashboard
-SUPABASE_URL=<url> SUPABASE_SERVICE_ROLE_KEY=<service-role-key> npm run verify:supabase
+VERIFY_ENV=staging \
+SUPABASE_URL=<staging-url> \
+SUPABASE_SERVICE_ROLE_KEY=<staging-service-role-key> \
+npm run verify:supabase
 ```
-Comprueba tablas, la vista y las RPC exposed. Debe terminar sin `FAIL`.
+Comprueba tablas, la vista y las RPC expuestas. Debe terminar sin `FAIL`.
+
+> **Nunca ejecutar este script contra producción.** Usa `service_role` e invoca RPCs
+> privilegiadas (`update_device_telemetry`, `delete_vehicle_cascade`,
+> `record_rate_limit_failure`). El script aborta salvo que `VERIFY_ENV=staging`.
+> En CI corre aislado en `verify-staging.yml` (programado + manual) con secretos
+> `STAGING_*`; los PRs no tienen acceso a credenciales privilegiadas.
+> Para producción, la verificación post-deploy debe ser de **solo lectura**.
 
 ### C. Publicación Realtime
 La migración agrega automáticamente a `supabase_realtime` las tablas `vehicles`, `devices`, `alerts`, `geofences` y `gps_locations`. Verificar en la consola (Database → Realtime) que estén las cinco. La vista `latest_gps_locations` no se publica: el front la consulta por REST y hace fallback a `gps_locations` si responde `PGRST202`/`42P01`.

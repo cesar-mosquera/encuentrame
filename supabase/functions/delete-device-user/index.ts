@@ -56,11 +56,16 @@ async function resolveVehicleId(
 ): Promise<string | null> {
   if (!deviceId) return null
 
-  const { data: regData } = await client
+  let registryQuery = client
     .from('device_registry')
     .select('vehicle_id')
     .eq('device_id', deviceId)
-    .maybeSingle()
+
+  if (organizationId) {
+    registryQuery = registryQuery.eq('organization_id', organizationId)
+  }
+
+  const { data: regData } = await registryQuery.maybeSingle()
 
   if (regData?.vehicle_id) return regData.vehicle_id as string
 
@@ -121,6 +126,38 @@ serve(async (req) => {
     return json({ error: 'auth_user_id, vehicle_id or device_id is required' }, 400, origin)
   }
 
+  const callerOrgId = profile.organization_id
+  if (!callerOrgId) {
+    return json({ error: 'Forbidden: Caller has no organization' }, 403, origin)
+  }
+
+  // C-01: todo auth_user_id debe resolver a un dispositivo de la organización
+  // del llamador. Sin esta validación, un vehicle_id sin device permitía borrar
+  // una cuenta Auth arbitraria.
+  let authDeviceId: string | null = null
+  if (auth_user_id) {
+    const { data: authDevice, error: authDeviceError } = await supabaseAdmin
+      .from('devices')
+      .select('id, organization_id')
+      .eq('auth_user_id', auth_user_id)
+      .maybeSingle()
+
+    if (authDeviceError) {
+      return json({ error: 'Could not fetch device details to verify organization' }, 500, origin)
+    }
+    if (!authDevice) {
+      return json({ error: 'Device not found' }, 404, origin)
+    }
+    if (authDevice.organization_id !== callerOrgId) {
+      return json({ error: 'Forbidden: Device organization mismatch' }, 403, origin)
+    }
+    authDeviceId = authDevice.id
+  }
+
+  if (device_id && authDeviceId && device_id !== authDeviceId) {
+    return json({ error: 'Conflicto: device_id y auth_user_id no corresponden al mismo dispositivo' }, 409, origin)
+  }
+
   let targetAuthUserId: string | null = auth_user_id ?? null
   let targetDeviceId: string | null = device_id ?? null
   let resolvedVehicleId: string | null = vehicle_id ?? null
@@ -131,12 +168,21 @@ serve(async (req) => {
     // Caso A: se recibió vehicle_id — derivar device_id desde vehicles
     const { data: vehicleData, error: vehicleError } = await supabaseAdmin
       .from('vehicles')
-      .select('device_id')
+      .select('device_id, organization_id')
       .eq('id', vehicle_id)
       .single()
 
     if (vehicleError || !vehicleData) {
       return json({ error: 'Vehicle not found or could not read device' }, 404, origin)
+    }
+    if (vehicleData.organization_id !== callerOrgId) {
+      return json({ error: 'Forbidden: Vehicle organization mismatch' }, 403, origin)
+    }
+    if (device_id && vehicleData.device_id !== device_id) {
+      return json({ error: 'Conflicto: vehicle_id y device_id no corresponden al mismo dispositivo' }, 409, origin)
+    }
+    if (auth_user_id && !vehicleData.device_id) {
+      return json({ error: 'Conflicto: el vehículo no tiene dispositivo asociado al auth_user_id' }, 409, origin)
     }
     targetDeviceId = vehicleData.device_id
 
@@ -154,7 +200,7 @@ serve(async (req) => {
       if (!deviceData) {
         return json({ error: 'Device not found' }, 404, origin)
       }
-      if (deviceData.organization_id !== profile?.organization_id) {
+      if (deviceData.organization_id !== callerOrgId) {
         return json({ error: 'Forbidden: Device organization mismatch' }, 403, origin)
       }
       // Resolver auth_user_id solo si no fue enviado en el body
@@ -178,7 +224,7 @@ serve(async (req) => {
     if (!deviceData) {
       return json({ error: 'Device not found' }, 404, origin)
     }
-    if (deviceData.organization_id !== profile?.organization_id) {
+    if (deviceData.organization_id !== callerOrgId) {
       return json({ error: 'Forbidden: Device organization mismatch' }, 403, origin)
     }
     targetDeviceId = deviceData?.id ?? null
@@ -187,7 +233,7 @@ serve(async (req) => {
     // tener fila (devices provisionados antes de que provision-device la insertara).
     // vehicles.device_id es la fuente autoritativa del vinculo, asi que se usa de
     // fallback: sin esto el vehiculo queda huerfano para siempre.
-    resolvedVehicleId = await resolveVehicleId(supabaseAdmin, targetDeviceId, profile?.organization_id)
+    resolvedVehicleId = await resolveVehicleId(supabaseAdmin, targetDeviceId, callerOrgId)
   }
 
   if (device_id && !vehicle_id && !auth_user_id) {
@@ -203,38 +249,56 @@ serve(async (req) => {
     if (!deviceData) {
       return json({ error: 'Device not found' }, 404, origin)
     }
-    if (deviceData.organization_id !== profile?.organization_id) {
+    if (deviceData.organization_id !== callerOrgId) {
       return json({ error: 'Forbidden: Device organization mismatch' }, 403, origin)
     }
     if (!targetAuthUserId && deviceData) targetAuthUserId = deviceData.auth_user_id;
 
     // Buscar si tiene un vehículo asociado (mismo helper que en el bloque de device_id)
-    resolvedVehicleId = await resolveVehicleId(supabaseAdmin, device_id, profile?.organization_id)
+    resolvedVehicleId = await resolveVehicleId(supabaseAdmin, device_id, callerOrgId)
   }
 
   // B2/B5b: Si el llamador envió MÚLTIPLES identificadores, verificar que apunten al MISMO dispositivo.
   // Sin esta validación, podría eliminarse el usuario de B mientras se borra el vehículo de A.
   
   if (targetDeviceId && targetAuthUserId) {
-    const { data: deviceByAuth } = await supabaseAdmin
+    const { data: deviceByAuth, error: deviceByAuthError } = await supabaseAdmin
       .from('devices')
-      .select('id')
+      .select('id, organization_id')
       .eq('auth_user_id', targetAuthUserId)
-      .single()
-      
-    if (!deviceByAuth || deviceByAuth.id !== targetDeviceId) {
+      .maybeSingle()
+
+    if (deviceByAuthError) {
+      return json({ error: 'Could not fetch device details to verify organization' }, 500, origin)
+    }
+
+    if (
+      !deviceByAuth ||
+      deviceByAuth.id !== targetDeviceId ||
+      deviceByAuth.organization_id !== callerOrgId
+    ) {
        return json({ error: 'Conflicto: device_id y auth_user_id no corresponden al mismo dispositivo' }, 409, origin)
     }
+  }
+
+  // C-01: nunca borrar una cuenta Auth sin un dispositivo de la organización
+  // del llamador que la respalde. Esto bloquea vehicle_id con device_id NULL.
+  if (targetAuthUserId && !targetDeviceId) {
+    return json({ error: 'Conflicto: auth_user_id sin dispositivo asociado' }, 409, origin)
   }
   
   if (targetDeviceId && resolvedVehicleId) {
     const { data: vehicleData } = await supabaseAdmin
       .from('vehicles')
-      .select('device_id')
+      .select('device_id, organization_id')
       .eq('id', resolvedVehicleId)
-      .single()
+      .maybeSingle()
       
-    if (!vehicleData || vehicleData.device_id !== targetDeviceId) {
+    if (
+      !vehicleData ||
+      vehicleData.device_id !== targetDeviceId ||
+      vehicleData.organization_id !== callerOrgId
+    ) {
        return json({ error: 'Conflicto: vehicle_id y device_id no corresponden al mismo dispositivo' }, 409, origin)
     }
   }
@@ -250,6 +314,7 @@ serve(async (req) => {
       .from('devices')
       .update({ deletion_pending: true })
       .eq('id', targetDeviceId)
+      .eq('organization_id', callerOrgId)
     if (flagErr) {
       console.warn('Could not set deletion_pending flag (non-fatal):', flagErr)
     }
@@ -258,6 +323,7 @@ serve(async (req) => {
       .from('devices')
       .update({ deletion_pending: true })
       .eq('auth_user_id', targetAuthUserId)
+      .eq('organization_id', callerOrgId)
     if (flagErr) {
       console.warn('Could not set deletion_pending flag (non-fatal):', flagErr)
     }
@@ -265,12 +331,11 @@ serve(async (req) => {
 
   // 1. Eliminar de Auth (solo si existe targetAuthUserId)
   if (targetAuthUserId) {
-    // B7: Intentar revocar sesiones globales antes de borrar al usuario.
-    const { error: signOutErr } = await supabaseAdmin.auth.admin.signOut(targetAuthUserId, 'global')
-    if (signOutErr) {
-      console.warn(`signOut global para ${targetAuthUserId} falló:`, signOutErr)
-    }
-
+    // No se llama a auth.admin.signOut aquí: esa API espera el JWT del usuario,
+    // no su UUID, y pasar el UUID producía un bad_jwt. Además deleteUser ya
+    // elimina las sesiones en cascada (auth.sessions), que es la revocación
+    // real; un access token ya emitido deja de servir en cuanto el usuario y sus
+    // sesiones desaparecen.
     const { error: deleteError } = await supabaseAdmin.auth.admin.deleteUser(targetAuthUserId)
     if (deleteError) {
       const msg = String(deleteError?.message || '').toLowerCase()
@@ -311,8 +376,16 @@ serve(async (req) => {
     }
 
     if (targetDeviceId) {
-      await supabaseAdmin.from('devices').update({ deletion_pending: false, status: 'inactive', auth_user_id: null }).eq('id', targetDeviceId)
-      await supabaseAdmin.from('device_registry').delete().eq('device_id', targetDeviceId)
+      await supabaseAdmin
+        .from('devices')
+        .update({ deletion_pending: false, status: 'inactive', auth_user_id: null })
+        .eq('id', targetDeviceId)
+        .eq('organization_id', callerOrgId)
+      await supabaseAdmin
+        .from('device_registry')
+        .delete()
+        .eq('device_id', targetDeviceId)
+        .eq('organization_id', callerOrgId)
     }
   } else if (targetDeviceId && !resolvedVehicleId) {
     // B3: No hay vehículo — limpiar solo el registro del dispositivo.
@@ -320,6 +393,7 @@ serve(async (req) => {
       .from('devices')
       .update({ status: 'inactive', auth_user_id: null, deletion_pending: false })
       .eq('id', targetDeviceId)
+      .eq('organization_id', callerOrgId)
   }
 
   return json({ success: true, message: 'Vehicle and user deleted successfully' }, 200, origin)

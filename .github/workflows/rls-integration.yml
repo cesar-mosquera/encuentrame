@@ -1,0 +1,51 @@
+name: RLS Integration
+
+# Pruebas de aislamiento multi-tenant contra un Supabase LOCAL levantado en el
+# runner. No usa secretos de producción ni de staging: las credenciales son las
+# claves locales efímeras del propio stack.
+#
+# Demuestra con usuarios y JWT reales que una organización no puede leer,
+# modificar ni eliminar datos de otra.
+
+on:
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  rls:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: gps-dashboard/package-lock.json
+
+      - name: Install dependencies
+        working-directory: gps-dashboard
+        run: npm ci
+
+      - name: Setup Supabase CLI
+        uses: supabase/setup-cli@v1
+        with:
+          version: latest
+
+      - name: Start local Supabase
+        run: supabase start -x studio
+
+      - name: Run RLS integration tests
+        run: |
+          eval "$(supabase status -o env)"
+          SUPABASE_URL="$API_URL" \
+          SUPABASE_ANON_KEY="$ANON_KEY" \
+          SUPABASE_SERVICE_ROLE_KEY="$SERVICE_ROLE_KEY" \
+          npm --prefix gps-dashboard run test:rls
+
+      - name: Stop local Supabase
+        if: always()
+        continue-on-error: true
+        run: supabase stop --no-backup || true

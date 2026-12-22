@@ -10,6 +10,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
+    "test:rls": "node scripts/rls_integration.js",
+    "test:edge": "node scripts/edge_functions_integration.js",
     "compile:android": "cd android && ./gradlew :app:compileDebugJavaWithJavac",
     "verify:supabase": "node scripts/verify_supabase_deployment.js",
     "preview": "vite preview"

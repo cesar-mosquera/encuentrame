@@ -1,0 +1,40 @@
+name: Verify Supabase (Staging)
+
+# Verificación de esquema sobre un Supabase de STAGING aislado.
+# Nunca apunta a producción: el script exige VERIFY_ENV=staging y usa
+# credenciales exclusivas de staging.
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: gps-dashboard/package-lock.json
+
+      - name: Install dependencies
+        working-directory: gps-dashboard
+        run: npm ci
+
+      - name: Verify Staging Schema
+        working-directory: gps-dashboard
+        run: npm run verify:supabase
+        env:
+          VERIFY_ENV: staging
+          SUPABASE_URL: ${{ secrets.STAGING_SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.STAGING_SUPABASE_SERVICE_ROLE_KEY }}
+          # Allowlist y denylist como VARIABLES de entorno protegido (no secretos):
+          # el Project ID no es sensible y así la protección es auditable en Git.
+          STAGING_PROJECT_REFS: ${{ vars.STAGING_PROJECT_REFS }}
+          PRODUCTION_PROJECT_REFS: ${{ vars.PRODUCTION_PROJECT_REFS }}
