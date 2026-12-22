@@ -64,7 +64,9 @@ schema_paths = []
 
 [db.seed]
 # If enabled, seeds the database after migrations during a db reset.
-enabled = true
+# Desactivado: el repositorio no incluye supabase/seed.sql y un `supabase start`
+# limpio fallaba al intentar aplicarlo.
+enabled = false
 # Specifies an ordered list of seed files to load during db reset.
 # Supports glob patterns relative to supabase directory: "./seeds/*.sql"
 sql_paths = ["./seed.sql"]
@@ -397,6 +399,12 @@ verify_jwt = false
 # El default del proyecto es true y se deja explicito para que nadie lo relaje por
 # error creyendo que es pareja de la anterior.
 verify_jwt = true
+
+[functions.traccar-ingest]
+# Traccar no tiene sesion de Supabase: llama servidor-a-servidor con el header
+# X-Traccar-Token. La propia funcion valida ese secreto contra
+# TRACCAR_INGEST_SECRET en tiempo constante; no debe aceptar JWT de usuario.
+verify_jwt = false
 
 [analytics]
 enabled = true

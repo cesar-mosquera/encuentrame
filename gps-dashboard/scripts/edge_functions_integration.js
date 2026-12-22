@@ -1,17 +1,19 @@
 /**
  * Pruebas de integración de Edge Functions contra Supabase LOCAL/EFÍMERO.
  *
- * Cubre provision-device y delete-device-user con HTTP real y JWT reales:
+ * Cubre provision-device, delete-device-user y traccar-ingest con HTTP real y
+ * JWT reales:
  *   - código válido / inválido / AUTO_PROVISION
  *   - rate limiting (429 tras 5 fallos)
  *   - re-aprovisionamiento y protección anti-hijack entre organizaciones
  *   - usuario sin autorización, viewer y admin de otra organización
  *   - borrado idempotente, cascada y revocación en Auth
+ *   - ingesta Traccar autenticada por X-Traccar-Token, deduplicada y con alertas
  *   - CORS, métodos y errores que no filtran secretos
  *
  * Requiere Supabase local con las funciones sirviéndose:
  *   SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY,
- *   PROVISION_SECRET, ALLOWED_ORIGIN
+ *   PROVISION_SECRET, TRACCAR_INGEST_SECRET, ALLOWED_ORIGIN
  *
  * La prueba de rate limit descubre la clave de IP que la propia función
  * persistió; no impone una IP por cabecera. La lógica de confianza en
@@ -28,11 +30,19 @@ const SUPABASE_URL = process.env.SUPABASE_URL;
 const ANON_KEY = process.env.SUPABASE_ANON_KEY;
 const SERVICE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
 const PROVISION_SECRET = process.env.PROVISION_SECRET;
+const TRACCAR_INGEST_SECRET = process.env.TRACCAR_INGEST_SECRET;
 const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN;
 
-if (!SUPABASE_URL || !ANON_KEY || !SERVICE_KEY || !PROVISION_SECRET || !ALLOWED_ORIGIN) {
+if (
+  !SUPABASE_URL ||
+  !ANON_KEY ||
+  !SERVICE_KEY ||
+  !PROVISION_SECRET ||
+  !TRACCAR_INGEST_SECRET ||
+  !ALLOWED_ORIGIN
+) {
   console.error(
-    '❌ Faltan variables: SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY, PROVISION_SECRET y ALLOWED_ORIGIN son obligatorias.'
+    '❌ Faltan variables: SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY, PROVISION_SECRET, TRACCAR_INGEST_SECRET y ALLOWED_ORIGIN son obligatorias.'
   );
   process.exit(1);
 }
@@ -68,6 +78,7 @@ function record(name, ok, detail = '') {
 function leaksSensitiveData(text) {
   return (
     text.includes(PROVISION_SECRET) ||
+    text.includes(TRACCAR_INGEST_SECRET) ||
     text.includes(SERVICE_KEY) ||
     /service_role/i.test(text) ||
     /(organizations|device_registry|provision_rate_limits|auth\.users)/i.test(text)
@@ -100,6 +111,16 @@ async function invoke(fn, { method = 'POST', body, origin, token, headers: extra
     // Respuesta no JSON (p. ej. OPTIONS).
   }
   return { status: response.status, headers: response.headers, text, json };
+}
+
+async function traccarIngest(body, { token = TRACCAR_INGEST_SECRET, headers = {} } = {}) {
+  return invoke('traccar-ingest', {
+    body,
+    headers: {
+      ...(token ? { 'X-Traccar-Token': token } : {}),
+      ...headers,
+    },
+  });
 }
 
 async function resetRateLimits() {
@@ -340,6 +361,275 @@ async function run() {
       'provision: las credenciales devueltas permiten escribir posiciones (RLS)',
       !loginError && !insertError,
       loginError?.message || insertError?.message
+    );
+  }
+
+  // ---- traccar-ingest -------------------------------------------------------
+  const traccarDeviceId = `edge-traccar-${runId}`;
+  {
+    const r = await traccarIngest(
+      { device: { uniqueId: traccarDeviceId }, position: { id: 990001, latitude: 0, longitude: 0 } },
+      { token: null }
+    );
+    record(
+      'traccar: sin X-Traccar-Token devuelve 401',
+      r.status === 401 && !leaksSensitiveData(r.text),
+      `status ${r.status} ${r.text}`
+    );
+  }
+
+  {
+    const r = await traccarIngest(
+      { device: { uniqueId: traccarDeviceId }, position: { id: 990001, latitude: 0, longitude: 0 } },
+      { token: 'token-incorrecto' }
+    );
+    record(
+      'traccar: token incorrecto devuelve 401 sin filtrar secretos',
+      r.status === 401 && !leaksSensitiveData(r.text),
+      `status ${r.status} ${r.text}`
+    );
+  }
+
+  {
+    const r = await invoke('traccar-ingest', {
+      method: 'GET',
+      headers: { 'X-Traccar-Token': TRACCAR_INGEST_SECRET },
+    });
+    record('traccar: GET rechazado con 405', r.status === 405, `status ${r.status}`);
+  }
+
+  {
+    const r = await traccarIngest('no-es-json');
+    record('traccar: JSON inválido devuelve 400', r.status === 400, `status ${r.status} ${r.text}`);
+  }
+
+  let traccarProvisioned;
+  {
+    const r = await provision(traccarDeviceId, codeA);
+    traccarProvisioned = r.json;
+    record(
+      'traccar: dispositivo de prueba provisionado',
+      r.status === 200 && Boolean(r.json?.email) && Boolean(r.json?.password),
+      `status ${r.status}`
+    );
+  }
+
+  const positionPayload = {
+    device: { uniqueId: traccarDeviceId, name: 'Traccar Device' },
+    position: {
+      id: 991001,
+      fixTime: '2026-12-22T12:00:00.000Z',
+      latitude: -0.1807,
+      longitude: -78.4678,
+      altitude: 2850,
+      speed: 10,
+      course: 45,
+      accuracy: 5,
+      valid: true,
+      attributes: { batteryLevel: 88 },
+    },
+  };
+
+  {
+    const r = await traccarIngest(positionPayload);
+    record(
+      'traccar: dispositivo aún en ingest_mode=android devuelve 409 device_not_cutover',
+      r.status === 409 && r.json?.error === 'device_not_cutover',
+      `status ${r.status} ${r.text}`
+    );
+  }
+
+  {
+    const { data, error } = await admin
+      .from('devices')
+      .update({ ingest_mode: 'traccar' })
+      .eq('id', traccarDeviceId)
+      .select('ingest_mode')
+      .maybeSingle();
+    record(
+      'traccar: service_role puede marcar ingest_mode=traccar',
+      !error && data?.ingest_mode === 'traccar',
+      error?.message ?? JSON.stringify(data)
+    );
+  }
+
+  {
+    const deviceClient = createClient(SUPABASE_URL, ANON_KEY, opts);
+    const { error: loginError } = await deviceClient.auth.signInWithPassword({
+      email: traccarProvisioned.email,
+      password: traccarProvisioned.password,
+    });
+    const { error: insertError } = await deviceClient.from('gps_locations').insert({
+      device_id: traccarDeviceId,
+      latitude: -0.19,
+      longitude: -78.49,
+      event_id: `edge-traccar-android-after-cutover-${runId}`,
+    });
+    const { error: telemetryError } = await deviceClient.rpc('update_device_telemetry', {
+      p_device_id: traccarDeviceId,
+      p_battery: 42,
+    });
+    record(
+      'traccar: tras el cutover el APK no puede insertar posiciones ni actualizar telemetría',
+      !loginError && Boolean(insertError) && Boolean(telemetryError),
+      JSON.stringify({
+        loginError: loginError?.message,
+        insertError: insertError?.message,
+        telemetryError: telemetryError?.message,
+      })
+    );
+  }
+
+  {
+    const r = await traccarIngest(positionPayload);
+    const { data: row } = await admin
+      .from('gps_locations')
+      .select('device_id, organization_id, event_id, ingest_source, traccar_position_id, latitude, longitude, speed, accuracy, altitude, bearing, timestamp')
+      .eq('device_id', traccarDeviceId)
+      .eq('event_id', 'traccar:991001')
+      .maybeSingle();
+    const { data: device } = await admin
+      .from('devices')
+      .select('last_seen, battery')
+      .eq('id', traccarDeviceId)
+      .maybeSingle();
+    const { data: vehicle } = await admin
+      .from('vehicles')
+      .select('speed, battery, last_update')
+      .eq('id', traccarDeviceId)
+      .maybeSingle();
+    record(
+      'traccar: posición válida se persiste en gps_locations con mapeo y origen',
+      r.status === 200 &&
+        r.json?.kind === 'position' &&
+        row?.organization_id === orgA &&
+        row?.ingest_source === 'traccar' &&
+        row?.traccar_position_id === 991001 &&
+        row?.speed === 18.52 &&
+        row?.accuracy === 5 &&
+        row?.altitude === 2850 &&
+        row?.bearing === 45 &&
+        Date.parse(row?.timestamp) === Date.parse('2026-12-22T12:00:00.000Z') &&
+        !leaksSensitiveData(r.text),
+      JSON.stringify({ status: r.status, json: r.json, row })
+    );
+    record(
+      'traccar: posición actualiza last_seen, battery, velocidad y last_update',
+      Boolean(device?.last_seen) &&
+        device?.battery === 88 &&
+        vehicle?.speed === 18.52 &&
+        vehicle?.battery === 88 &&
+        Boolean(vehicle?.last_update),
+      JSON.stringify({ device, vehicle })
+    );
+  }
+
+  {
+    const r = await traccarIngest(positionPayload);
+    const { data: rows } = await admin
+      .from('gps_locations')
+      .select('id')
+      .eq('device_id', traccarDeviceId)
+      .eq('event_id', 'traccar:991001');
+    record(
+      'traccar: reintento de la misma posición no duplica gps_locations',
+      r.status === 200 && rows?.length === 1,
+      `status ${r.status}, filas=${rows?.length}`
+    );
+  }
+
+  {
+    const r = await traccarIngest({
+      ...positionPayload,
+      position: { ...positionPayload.position, id: 991003, latitude: 95 },
+    });
+    record('traccar: coordenadas inválidas devuelven 400', r.status === 400, `status ${r.status} ${r.text}`);
+  }
+
+  {
+    const r = await traccarIngest({
+      ...positionPayload,
+      device: { uniqueId: `edge-traccar-unknown-${runId}` },
+      position: { ...positionPayload.position, id: 991004 },
+    });
+    record(
+      'traccar: dispositivo no registrado devuelve 404 para forzar reintento/registro',
+      r.status === 404 && r.json?.error === 'device_not_registered',
+      `status ${r.status} ${r.text}`
+    );
+  }
+
+  const eventPayload = {
+    device: { uniqueId: traccarDeviceId, name: 'Traccar Device' },
+    position: {
+      id: 991002,
+      fixTime: '2026-12-22T12:01:00.000Z',
+      latitude: -0.1807,
+      longitude: -78.4678,
+      speed: 5,
+      attributes: { batteryLevel: 80 },
+    },
+    event: {
+      id: 771001,
+      type: 'geofenceEnter',
+      eventTime: '2026-12-22T12:01:00.000Z',
+      deviceId: 1,
+      positionId: 991002,
+      geofenceId: 7,
+      attributes: {},
+    },
+    geofence: { id: 7, name: 'Zona Quito' },
+  };
+
+  {
+    const r = await traccarIngest(eventPayload);
+    const { data: alert } = await admin
+      .from('alerts')
+      .select('organization_id, vehicle_id, plate, severity, title, description, location_name, lat, lng, speed, battery, timestamp, traccar_event_id')
+      .eq('traccar_event_id', 771001)
+      .maybeSingle();
+    record(
+      'traccar: geofenceEnter crea alerta con organización, vehículo y geocerca',
+      r.status === 200 &&
+        r.json?.kind === 'alert' &&
+        alert?.organization_id === orgA &&
+        alert?.vehicle_id === traccarDeviceId &&
+        alert?.severity === 'warning' &&
+        alert?.title === 'Entrada a geocerca' &&
+        alert?.description === 'El dispositivo entró en la geocerca Zona Quito.' &&
+        alert?.location_name === 'Zona Quito' &&
+        alert?.lat === -0.1807 &&
+        alert?.lng === -78.4678 &&
+        alert?.speed === 9.26 &&
+        alert?.battery === 80 &&
+        alert?.traccar_event_id === 771001 &&
+        !leaksSensitiveData(r.text),
+      JSON.stringify({ status: r.status, json: r.json, alert })
+    );
+  }
+
+  {
+    const r = await traccarIngest(eventPayload);
+    const { data: alerts } = await admin
+      .from('alerts')
+      .select('id')
+      .eq('traccar_event_id', 771001);
+    record(
+      'traccar: reintento del mismo evento no duplica alerts',
+      r.status === 200 && alerts?.length === 1,
+      `status ${r.status}, filas=${alerts?.length}`
+    );
+  }
+
+  {
+    const r = await traccarIngest({
+      ...eventPayload,
+      event: { ...eventPayload.event, id: 771002, type: 'deviceMoving' },
+    });
+    record(
+      'traccar: evento no alertable se ignora con 200',
+      r.status === 200 && r.json?.ignored === true && r.json?.reason === 'event_not_alerted',
+      `status ${r.status} ${r.text}`
     );
   }
 

@@ -1,16 +1,17 @@
 # GPS Fleet Monitor
 
-Panel web y aplicación Android para monitorear dispositivos GPS en tiempo real. El proyecto combina React/Vite, Supabase, Leaflet y un servicio Android en foreground para enviar la ubicación periódicamente, incluso con la pantalla apagada.
+Panel web para monitorear dispositivos GPS en tiempo real. La ingesta de rastreadores usa Traccar como motor oficial y Supabase como base de datos del panel; React/Vite, Leaflet y una app Android legado completan el proyecto. El APK Android y su protocolo propio quedan congelados durante la transición a Traccar.
 
 ## Qué incluye
 
+- Motor de ingesta Traccar para rastreadores GPS comerciales (`deploy/traccar/`).
 - Panel web protegido con Supabase Auth.
 - Mapa con seguimiento de dispositivos y estado online/offline.
 - Registro de dispositivos en `devices`.
-- Historial de posiciones en `gps_locations`.
+- Historial de posiciones en `gps_locations` (origen `android` legado o `traccar`).
 - Datos de latitud, longitud, velocidad, precisión, rumbo y batería.
 - Alertas, geocercas e historial de rutas.
-- Aplicación Android con envío GPS cada 30 segundos.
+- Aplicación Android legado con envío GPS cada 30 segundos (sin nuevas funciones de protocolo).
 - Tests unitarios y build de producción con Vite.
 
 ## supabase contra
@@ -67,25 +68,38 @@ No subas `.env`, `service_role`, contraseñas, keystores ni archivos de configur
 3. Activa Authentication con Email.
 4. Crea el usuario real del panel desde Authentication > Users.
 5. Crea una organización y relaciona el UUID del usuario en `public.profiles` con rol `owner` o `admin`.
-6. Despliega las Edge Functions. Las dos requieren `ALLOWED_ORIGIN` y fallan de forma explícita si no está definida:
+6. Despliega las Edge Functions. `provision-device` y `delete-device-user` requieren `ALLOWED_ORIGIN`; `traccar-ingest` requiere `TRACCAR_INGEST_SECRET` y falla de forma explícita si faltan:
 
    ```bash
    cd supabase
    supabase secrets set ALLOWED_ORIGIN=https://tu-panel.vercel.app
    supabase secrets set PROVISION_SECRET=<valor-aleatorio>
+   supabase secrets set TRACCAR_INGEST_SECRET=<secreto-largo-aleatorio>
    supabase functions deploy provision-device
    supabase functions deploy delete-device-user
+   supabase functions deploy traccar-ingest
    ```
 
-   `PROVISION_SECRET` es el código de aprovisionamiento del dispositivo. El APK lo envía en el **cuerpo JSON** de la petición (`{"deviceId": "...", "activationCode": "..."}`), no en un header.
+   `PROVISION_SECRET` es el código de aprovisionamiento del dispositivo. El APK lo envía en el **cuerpo JSON** de la petición (`{"deviceId": "...", "activationCode": "..."}`), no en un header. `TRACCAR_INGEST_SECRET` debe coincidir con el configurado en `deploy/traccar/.env`.
 7. Configura las variables `VITE_SUPABASE_URL` y `VITE_SUPABASE_ANON_KEY` en Vercel para Production, Preview y Development.
 8. Haz Redeploy desde `main`.
 
-El flujo esperado es:
+El flujo actual durante la transición es:
 
 ```text
-APK (provision-device -> Auth propio) -> devices + gps_locations -> panel React -> mapa y estado offline
+Rastreador comercial -> Traccar -> traccar-ingest -> Supabase -> panel React
+APK legado (congelado, solo si devices.ingest_mode = 'android') -> Supabase -> panel React
 ```
+
+El cutover es por dispositivo con `npm run traccar:sync-devices` y
+`npm run traccar:cutover -- <device-id>` (dry-run por defecto, `--apply` para
+aplicar y `--rollback --apply` para revertir). Tras pasar a `ingest_mode='traccar'`
+la RLS, la RPC de telemetría y el trigger estructural bloquean las escrituras
+directas del APK.
+
+Ver `deploy/traccar/README.md` para levantar Traccar, registrar dispositivos,
+hacer el cutover y verificar la ingesta real, y `docs/decisions/0001-traccar-ingest.md`
+para la decisión de arquitectura.
 
 Cada dispositivo se aprovisiona una sola vez: la Edge Function crea su cuenta Auth, guarda `devices.auth_user_id` y devuelve email/password al APK, que los guarda en `SharedPreferences`. El APK ya no escribe como `anon`; usa el JWT del dispositivo (`app_metadata.device_id`) y las políticas RLS lo obligan a tocar solo su propia fila y sus posiciones.
 

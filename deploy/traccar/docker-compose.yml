@@ -1,0 +1,72 @@
+name: gps-traccar
+
+# Stack mínimo de Traccar para la ingesta de rastreadores GPS.
+# El reenvío de posiciones/eventos apunta a la Edge Function traccar-ingest de
+# Supabase; Traccar no reemplaza al panel ni a Supabase como base de datos.
+#
+# Uso:
+#   cp .env.example .env
+#   docker compose up -d
+#
+# Ver README.md para el despliegue en VPS y la configuración de secretos.
+
+services:
+  database:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: traccar
+      POSTGRES_USER: traccar
+      POSTGRES_PASSWORD: ${TRACCAR_DB_PASSWORD:?Defina TRACCAR_DB_PASSWORD en deploy/traccar/.env}
+    volumes:
+      - traccar-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U traccar -d traccar"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  traccar:
+    image: traccar/traccar:6.18.1
+    restart: unless-stopped
+    depends_on:
+      database:
+        condition: service_healthy
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      CONFIG_USE_ENVIRONMENT_VARIABLES: "true"
+      DATABASE_DRIVER: org.postgresql.Driver
+      DATABASE_URL: jdbc:postgresql://database:5432/traccar
+      DATABASE_USER: traccar
+      DATABASE_PASSWORD: ${TRACCAR_DB_PASSWORD:?Defina TRACCAR_DB_PASSWORD en deploy/traccar/.env}
+      WEB_ADDRESS: 0.0.0.0
+      WEB_PORT: "8082"
+      WEB_CONSOLE: "false"
+      WEB_SHOW_STACK_TRACES: "false"
+      FORWARD_TYPE: json
+      FORWARD_URL: ${TRACCAR_INGEST_URL:?Defina TRACCAR_INGEST_URL en deploy/traccar/.env}
+      FORWARD_HEADER: "X-Traccar-Token: ${TRACCAR_INGEST_SECRET:?Defina TRACCAR_INGEST_SECRET en deploy/traccar/.env}"
+      FORWARD_RETRY_ENABLE: "true"
+      FORWARD_RETRY_DELAY: "1000"
+      FORWARD_RETRY_COUNT: "10"
+      FORWARD_RETRY_LIMIT: "1000"
+      EVENT_FORWARD_TYPE: json
+      EVENT_FORWARD_URL: ${TRACCAR_INGEST_URL:?Defina TRACCAR_INGEST_URL en deploy/traccar/.env}
+      EVENT_FORWARD_HEADER: "X-Traccar-Token: ${TRACCAR_INGEST_SECRET:?Defina TRACCAR_INGEST_SECRET en deploy/traccar/.env}"
+    ports:
+      - "${TRACCAR_WEB_PORT:-8082}:8082"
+      - "5000-5500:5000-5500/tcp"
+      - "5000-5500:5000-5500/udp"
+    volumes:
+      - traccar-logs:/opt/traccar/logs
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8082/api/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+      retries: 10
+
+volumes:
+  traccar-db:
+  traccar-logs:

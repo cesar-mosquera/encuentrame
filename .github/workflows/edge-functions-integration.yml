@@ -1,13 +1,16 @@
 name: Edge Functions Integration
 
-# Pruebas de integración de provision-device y delete-device-user contra un
-# Supabase LOCAL levantado en el runner. No usa secretos de producción: las
-# claves y el PROVISION_SECRET son valores efímeros de esta ejecución.
+# Pruebas de integración de provision-device, delete-device-user y
+# traccar-ingest contra un Supabase LOCAL levantado en el runner. No usa
+# secretos de producción: las claves y los secretos de prueba son valores
+# efímeros de esta ejecución.
 #
 # Demuestra con HTTP real, JWT reales y consultas de filas afectadas que:
 #   - el código válido/inválido, el rate limit y su ventana funcionan,
 #   - un admin de otra organización no puede borrar dispositivos ajenos,
 #   - el borrado revoca Auth y deja de aceptar posiciones con un token vivo,
+#   - traccar-ingest exige X-Traccar-Token, deduplica posiciones/eventos y
+#     crea alertas con organización y vehículo correctos,
 #   - las respuestas no filtran secretos ni detalles del esquema.
 
 on:
@@ -46,6 +49,7 @@ jobs:
           cat > supabase/functions/.env <<'EOF'
           ALLOWED_ORIGIN=http://localhost:5173
           PROVISION_SECRET=local-integration-provision-secret
+          TRACCAR_INGEST_SECRET=local-integration-traccar-secret
           EOF
 
       - name: Start local Supabase
@@ -58,6 +62,7 @@ jobs:
           SUPABASE_ANON_KEY="$ANON_KEY" \
           SUPABASE_SERVICE_ROLE_KEY="$SERVICE_ROLE_KEY" \
           PROVISION_SECRET=local-integration-provision-secret \
+          TRACCAR_INGEST_SECRET=local-integration-traccar-secret \
           ALLOWED_ORIGIN=http://localhost:5173 \
           npm --prefix gps-dashboard run test:edge
 

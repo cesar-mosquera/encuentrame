@@ -17,6 +17,7 @@ funcione en todos los caminos de UI/API. Por eso se distinguen estos estados:
 | RLS en Supabase local | Validado |
 | Paridad con Supabase remoto | Pendiente |
 | Edge Functions | Validado en local (`test:edge`); pendiente en remoto |
+| Traccar (`traccar-ingest`, stack y runbook) | Validado en local con Traccar 6.18.1 real (posición + geofenceEnter); pendiente VPS/staging y rastreador físico |
 | Enlace compartido UI/API | Pendiente |
 | Retención y eliminación | Pendiente |
 | Android en dispositivos reales | Pendiente |
@@ -96,13 +97,21 @@ Comprueba tablas, la vista y las RPC expuestas. Debe terminar sin `FAIL`.
 La migración agrega automáticamente a `supabase_realtime` las tablas `vehicles`, `devices`, `alerts`, `geofences` y `gps_locations`. Verificar en la consola (Database → Realtime) que estén las cinco. La vista `latest_gps_locations` no se publica: el front la consulta por REST y hace fallback a `gps_locations` si responde `PGRST202`/`42P01`.
 
 ### D. Despliegue de Edge Functions
-Las **dos** funciones hacen fail-fast si `ALLOWED_ORIGIN` no está definida (devuelven 500 en toda petición), y ambas exigen la service role key del proyecto.
+`provision-device` y `delete-device-user` hacen fail-fast si `ALLOWED_ORIGIN` no está definida (devuelven 500 en toda petición), y las tres funciones exigen la service role key del proyecto. `traccar-ingest` usa `TRACCAR_INGEST_SECRET` en lugar de `ALLOWED_ORIGIN`:
 ```bash
 supabase secrets set ALLOWED_ORIGIN="https://tu-panel.vercel.app" --project-ref <tu-project-ref>
 supabase secrets set PROVISION_SECRET="<valor-aleatorio>" --project-ref <tu-project-ref>
+supabase secrets set TRACCAR_INGEST_SECRET="<secreto-largo-aleatorio>" --project-ref <tu-project-ref>
 supabase functions deploy provision-device --project-ref <tu-project-ref>
 supabase functions deploy delete-device-user --project-ref <tu-project-ref>
+supabase functions deploy traccar-ingest --project-ref <tu-project-ref>
 ```
+
+El stack Traccar, el registro de dispositivos, el cutover por dispositivo con
+`devices.ingest_mode` y la verificación local con Traccar 6.18.1 real están
+documentados en `deploy/traccar/README.md`. La decisión de congelar el protocolo
+Android legado está en `docs/decisions/0001-traccar-ingest.md`. El cutover no se
+ha ejecutado en producción.
 
 > `PROVISION_SECRET` es el código de aprovisionamiento que el APK envía en el **cuerpo JSON**
 > (`{"deviceId": "...", "activationCode": "..."}`), no en un header. El limitador de tasa
@@ -131,13 +140,14 @@ values ('<uuid-de-auth.users>', '<organization_id>', 'Admin', 'owner');
 > nunca se reasignan solos.
 
 ### F. `verify_jwt` de las funciones
-`supabase/config.toml` fija el comportamiento de forma explícita, porque los dos casos son
-opuestos y el default del proyecto no sirve para ninguno:
+`supabase/config.toml` fija el comportamiento de forma explícita, porque los casos no tienen el mismo default y el default del proyecto no sirve para todos:
 - `provision-device`: `verify_jwt = false`. La llama el dispositivo **antes** de tener
   sesión, así que todavía no existe JWT que validar. La autenticación la hace la propia
   función (código de activación + rate limit). Sin esta línea el gateway devolvía 401 y el
   alta del dispositivo nunca ocurría.
 - `delete-device-user`: `verify_jwt = true`. La invoca el panel con la sesión del usuario.
+- `traccar-ingest`: `verify_jwt = false`. La llama el servidor Traccar sin sesión de
+  Supabase; la función exige `X-Traccar-Token` == `TRACCAR_INGEST_SECRET`.
 
 Un cambio en `config.toml` solo afecta a despliegues **nuevos**: tras cambiarla hay que
 volver a desplegar las funciones para que el gateway aplique la nueva política.

@@ -24,6 +24,10 @@ supabase/.temp/
 supabase/.branches/
 supabase/.locks/
 
+# Secretos de despliegue de Traccar (nunca subir)
+deploy/traccar/.env
+supabase/functions/.env
+
 # Keystores y firma Android
 *.jks
 *.keystore
