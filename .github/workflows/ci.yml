@@ -35,6 +35,10 @@ jobs:
         working-directory: gps-dashboard
         run: npm test
 
+      - name: Sync Capacitor Android project
+        working-directory: gps-dashboard
+        run: npx cap sync android
+
       # La verificación de Supabase NO corre aquí a propósito.
       # Invoca RPCs privilegiadas con service_role y jamás debe tocar producción
       # desde un push/PR. Vive aislada en verify-staging.yml (staging + nightly)
