@@ -35,12 +35,10 @@ jobs:
         working-directory: gps-dashboard
         run: npm test
 
-      - name: Verify Supabase Deployment
-        working-directory: gps-dashboard
-        run: npm run verify:supabase
-        env:
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      # La verificación de Supabase NO corre aquí a propósito.
+      # Invoca RPCs privilegiadas con service_role y jamás debe tocar producción
+      # desde un push/PR. Vive aislada en verify-staging.yml (staging + nightly)
+      # y la verificación post-deploy es de solo lectura.
 
       - name: Setup Java
         uses: actions/setup-java@v4

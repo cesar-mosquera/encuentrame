@@ -10,6 +10,7 @@
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts'
+import { resolveClientIp } from '../_shared/client_ip.js'
 
 const supabase = createClient(
   Deno.env.get('SUPABASE_URL') ?? '',
@@ -184,14 +185,22 @@ function cleanBattery(value: unknown): number | null {
 
 const SAFE_DEVICE_ID = /^[a-zA-Z0-9_-]{1,64}$/
 
-serve(async (req) => {
+serve(async (req, connInfo) => {
   const origin = req.headers.get('Origin')
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: corsHeaders(origin) })
   }
   if (req.method !== 'POST') return json({ error: 'method not allowed' }, 405, origin)
 
-  const clientIp = req.headers.get('cf-connecting-ip') || req.headers.get('x-real-ip') || req.headers.get('x-forwarded-for')?.split(',').pop()?.trim() || 'unknown-ip'
+  // Las cabeceras de proxy solo se confían si el operador lo declara: detrás de
+  // un proxy de confianza hay que fijar TRUST_PROXY_HEADERS=true. Sin esa
+  // variable se usa el peer real y el cliente no puede rotar su IP para evadir
+  // el rate limit.
+  const clientIp = resolveClientIp({
+    headers: req.headers,
+    peer: (connInfo as { remoteAddr?: { hostname?: string } })?.remoteAddr?.hostname,
+    trustProxyHeaders: Deno.env.get('TRUST_PROXY_HEADERS') === 'true',
+  })
 
   let parsed: unknown
   try {

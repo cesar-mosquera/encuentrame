@@ -1,0 +1,80 @@
+name: Edge Functions Integration
+
+# Pruebas de integración de provision-device y delete-device-user contra un
+# Supabase LOCAL levantado en el runner. No usa secretos de producción: las
+# claves y el PROVISION_SECRET son valores efímeros de esta ejecución.
+#
+# Demuestra con HTTP real, JWT reales y consultas de filas afectadas que:
+#   - el código válido/inválido, el rate limit y su ventana funcionan,
+#   - un admin de otra organización no puede borrar dispositivos ajenos,
+#   - el borrado revoca Auth y deja de aceptar posiciones con un token vivo,
+#   - las respuestas no filtran secretos ni detalles del esquema.
+
+on:
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  edge-functions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: gps-dashboard/package-lock.json
+
+      - name: Install dependencies
+        working-directory: gps-dashboard
+        run: npm ci
+
+      - name: Setup Supabase CLI
+        uses: supabase/setup-cli@v1
+        with:
+          version: latest
+
+      # Las Edge Functions leen estos valores al cargar el módulo. Si faltan,
+      # fallan cerrándose (throw) en vez de arrancar sin CORS ni secreto.
+      - name: Configure local Edge Function secrets
+        run: |
+          mkdir -p supabase/functions
+          cat > supabase/functions/.env <<'EOF'
+          ALLOWED_ORIGIN=http://localhost:5173
+          PROVISION_SECRET=local-integration-provision-secret
+          EOF
+
+      - name: Start local Supabase
+        run: supabase start -x studio
+
+      - name: Run Edge Functions integration tests
+        run: |
+          eval "$(supabase status -o env)"
+          SUPABASE_URL="$API_URL" \
+          SUPABASE_ANON_KEY="$ANON_KEY" \
+          SUPABASE_SERVICE_ROLE_KEY="$SERVICE_ROLE_KEY" \
+          PROVISION_SECRET=local-integration-provision-secret \
+          ALLOWED_ORIGIN=http://localhost:5173 \
+          npm --prefix gps-dashboard run test:edge
+
+      # if: always() cubre fallos de pruebas, fallos de inicialización y
+      # cancelaciones. continue-on-error evita que la limpieza oculte el fallo
+      # real, pero el resultado se registra como diagnóstico: un stack que no se
+      # detiene es un problema de recursos, no algo que deba pasar en silencio.
+      - name: Stop local Supabase
+        if: always()
+        continue-on-error: true
+        run: |
+          set +e
+          supabase stop --no-backup
+          status=$?
+          echo "supabase stop exit code: $status"
+          if [ "$status" -ne 0 ]; then
+            echo "::warning::supabase stop falló con código $status; recabando diagnóstico"
+            supabase status || true
+          fi
+          exit 0
