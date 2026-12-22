@@ -55,5 +55,7 @@ jobs:
         working-directory: gps-dashboard/android
         run: ./gradlew :app:compileDebugJavaWithJavac
         env:
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+          # compileDebugJavaWithJavac no necesita credenciales reales; el fallback
+          # permite compilar en CI aunque los secretos no esten configurados.
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL || 'https://ci-placeholder.supabase.co' }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY || 'ci-placeholder-anon-key' }}
